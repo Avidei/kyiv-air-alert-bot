@@ -133,7 +133,9 @@ All settings live in `.env` next to the script. Environment variables with the s
 
 ## 4. Run it as a service
 
-This script runs continuously. It is **not** meant for cron. Run the first-time setup by hand first, because a service has no terminal and cannot answer questions. If `.env` is missing, the service stops with an error instead of waiting for input.
+This script runs continuously. Do not run it from cron on a schedule such as `*/15`: every run would start another copy. Start it once and leave it running, with systemd (recommended), cron `@reboot`, or Docker.
+
+Run the first-time setup by hand first, because a service has no terminal and cannot answer questions. If `.env` is missing, the script stops with an error instead of waiting for input.
 
 ### systemd (Linux)
 
@@ -178,6 +180,60 @@ This script runs continuously. It is **not** meant for cron. Run the first-time 
    journalctl -u kyiv-air-alert-bot -f
    ```
 
+### cron `@reboot` (start once after boot)
+
+Use this if you prefer cron or have no root access. The script starts once after every boot and keeps running.
+
+1. Check the paths (use your own), and test the exact command by hand. Stop it with Ctrl+C once you see `Start: ...` in the output:
+
+   ```bash
+   cd /opt/kyiv-air-alert-bot && .venv/bin/python kyiv_air_alert_bot.py
+   ```
+
+2. Open the crontab of the user who owns `.env`:
+
+   ```bash
+   crontab -e
+   ```
+
+3. Add this line (adjust the folder):
+
+   ```cron
+   @reboot sleep 30 && cd /opt/kyiv-air-alert-bot && flock -n /tmp/kyiv-air-alert-bot.lock .venv/bin/python kyiv_air_alert_bot.py >> bot.log 2>&1
+   ```
+
+   - `@reboot` runs the command once when the computer starts.
+   - `sleep 30` gives the network time to come up. The script retries on its own if the network is still down, so this only keeps errors out of the log.
+   - `cd ...` matters: the script keeps `.env` and `alert_state.json` next to itself.
+   - `flock -n` makes sure only one copy runs, even if you also start it by hand.
+   - `>> bot.log 2>&1` writes the log to `bot.log`.
+
+4. Check that it is installed:
+
+   ```bash
+   crontab -l
+   ```
+
+5. Start it now without rebooting. This is the same command, sent to the background:
+
+   ```bash
+   cd /opt/kyiv-air-alert-bot && nohup flock -n /tmp/kyiv-air-alert-bot.lock .venv/bin/python kyiv_air_alert_bot.py >> bot.log 2>&1 &
+   ```
+
+6. Watch the log, stop the bot, or check whether it is running:
+
+   ```bash
+   tail -f /opt/kyiv-air-alert-bot/bot.log
+   pkill -f kyiv_air_alert_bot.py
+   pgrep -af kyiv_air_alert_bot.py
+   ```
+
+Things cron does not do for you, compared to systemd:
+
+- **No automatic restart.** Network and API errors are handled inside the script, but if the process itself is killed, it stays down until the next boot or until you start it again. Check `pgrep` now and then, or use systemd.
+- **The log keeps growing.** `bot.log` gets an `Alive` line every 10 minutes, about 150 lines a day. Clear it occasionally (`: > bot.log`) or add it to logrotate.
+- **`flock` is Linux-only.** On macOS install it with `brew install flock`, or remove the `flock -n /tmp/kyiv-air-alert-bot.lock` part and make sure you never start a second copy. A Mac also stops the script while it sleeps, so a server is a better home for the bot.
+
 ### Docker
 
 Run the setup once on the host (step 2) to create `.env`, then:
@@ -221,6 +277,7 @@ An `Alive` line appears every 10 minutes, so you can tell a quiet period from a 
 | `.env` | Your token, chat ID and settings (created on first run, `chmod 600`) |
 | `.env.example` | Example of the `.env` format |
 | `alert_state.json` | Last known alert status for your region (created automatically) |
+| `bot.log` | Log file, only if you run it from cron as shown above |
 | `requirements.txt` | Python dependencies |
 
 To force a fresh message for testing, stop the script, delete `alert_state.json` and start it with `NOTIFY_ON_START=1`:
@@ -237,6 +294,7 @@ NOTIFY_ON_START=1 python kyiv_air_alert_bot.py
 ```gitignore
 .env
 alert_state.json
+bot.log
 __pycache__/
 *.pyc
 .venv/
