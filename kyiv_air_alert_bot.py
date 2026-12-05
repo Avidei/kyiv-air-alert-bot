@@ -21,6 +21,14 @@ Usage:
   python3 kyiv_air_alert_bot.py --probe      print the raw API response for the region
   python3 kyiv_air_alert_bot.py --regions [filter]   list region ids (e.g. --regions Київ)
 
+Background / autostart (Linux and macOS):
+  python3 kyiv_air_alert_bot.py --install-cron    add @reboot to crontab and start in background now
+  python3 kyiv_air_alert_bot.py --uninstall-cron  remove the crontab entry (the bot keeps running)
+  python3 kyiv_air_alert_bot.py --background      start in background now (log: bot.log)
+  python3 kyiv_air_alert_bot.py --status          is it running? shows pid and last log lines
+  python3 kyiv_air_alert_bot.py --stop            stop the background bot
+Only one copy can run at a time (lock file .bot.lock), so extra starts exit harmlessly.
+
 Configuration lives in .env next to the script (created by the wizard, chmod 600).
 Environment variables override .env values:
   TG_BOT_TOKEN     bot token from @BotFather
@@ -38,6 +46,7 @@ import json
 import logging
 import os
 import signal
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -45,11 +54,20 @@ from pathlib import Path
 
 import requests
 
+try:
+    import fcntl  # Unix only; used for the single-instance lock
+except ImportError:  # Windows: no lock, background/cron commands are unavailable
+    fcntl = None
+
 API_BASE = "https://siren.pp.ua/api/v3"
 TG_API = "https://api.telegram.org/bot{token}/{method}"
 
 BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = BASE_DIR / ".env"
+LOCK_FILE = BASE_DIR / ".bot.lock"
+LOG_FILE = BASE_DIR / "bot.log"
+SCRIPT = Path(__file__).resolve()
+CRON_TAG = "# kyiv_air_alert_bot"   # marks our crontab line so it can be updated/removed
 REQUIRED_KEYS = ("TG_BOT_TOKEN", "TG_CHAT_ID", "REGION_ID")
 DEFAULTS = {
     "REGION_ID": "31",
@@ -446,11 +464,8 @@ def run_setup(existing: dict) -> None:
         "7) Send the current status to the group on every start?", cfg.get("NOTIFY_ON_START") == "1") else "0"
 
     write_env_file(cfg)
-    print(f"\nSaved to {ENV_FILE} (permissions 600).")
-
-    if ask_yes_no("Send a test message to the group now?", True):
-        send_telegram(Config(), "✅ kyiv_air_alert_bot налаштовано")
-    print()
+    # The group was already verified with a real test message in step 2
+    print(f"\nSaved to {ENV_FILE} (permissions 600).\n")
 
 
 # ---------- State ----------
@@ -535,8 +550,170 @@ def monitor(cfg: Config) -> None:
             time.sleep(1)
 
 
+# ---------- Single instance, background run, cron ----------
+
+_lock_handle = None  # kept open for the whole lifetime of the monitor process
+
+
+def acquire_lock() -> bool:
+    """Take the single-instance lock; False if another copy already holds it."""
+    global _lock_handle
+    if fcntl is None:
+        return True
+    handle = open(LOCK_FILE, "a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return False
+    handle.seek(0)
+    handle.truncate()
+    handle.write(str(os.getpid()))
+    handle.flush()
+    _lock_handle = handle
+    return True
+
+
+def running_pid():
+    """Return the pid of the running monitor, or None if nothing is running."""
+    if fcntl is None or not LOCK_FILE.exists():
+        return None
+    with open(LOCK_FILE, "a+") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            return None  # we could lock it, so nobody holds it
+        except OSError:
+            handle.seek(0)
+            content = handle.read().strip()
+            return int(content) if content.isdigit() else -1
+
+
+def require_unix(feature: str) -> None:
+    if fcntl is None:
+        print(f"{feature} is supported on Linux and macOS only.")
+        sys.exit(1)
+
+
+def start_background() -> bool:
+    """Start the monitor as a detached process writing to bot.log."""
+    require_unix("Background mode")
+    pid = running_pid()
+    if pid:
+        print(f"Already running (pid {pid}). Log: {LOG_FILE}")
+        return True
+    with open(LOG_FILE, "a") as log_out:
+        proc = subprocess.Popen(
+            [sys.executable, str(SCRIPT)],
+            cwd=BASE_DIR,
+            stdin=subprocess.DEVNULL,
+            stdout=log_out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,  # survives closing the terminal
+            env={**os.environ, "PYTHONUNBUFFERED": "1"},
+        )
+    # Give it a moment to take the lock or fail on startup
+    for _ in range(10):
+        time.sleep(0.5)
+        if proc.poll() is not None:
+            print(f"The bot exited right away (code {proc.returncode}). See {LOG_FILE}")
+            return False
+        if running_pid():
+            break
+    print(f"Started in background (pid {proc.pid}). Log: {LOG_FILE}")
+    print(f"Stop with: {Path(sys.executable).name} {SCRIPT.name} --stop")
+    return True
+
+
+def stop_background() -> None:
+    require_unix("Background mode")
+    pid = running_pid()
+    if not pid or pid < 0:
+        print("Not running." if not pid else "Running, but the pid is unknown. Use: pkill -f " + SCRIPT.name)
+        return
+    os.kill(pid, signal.SIGTERM)
+    # The monitor checks for stop every second, but an HTTP request may take up to 15 s
+    for _ in range(40):
+        time.sleep(0.5)
+        if not running_pid():
+            print(f"Stopped (pid {pid}).")
+            return
+    print(f"Still running after 20 s, forcing (pid {pid}).")
+    os.kill(pid, signal.SIGKILL)
+
+
+def show_status() -> None:
+    require_unix("Background mode")
+    pid = running_pid()
+    print(f"Running (pid {pid})" if pid else "Not running")
+    entry = next((l for l in read_crontab().splitlines() if CRON_TAG in l), None)
+    print(f"Autostart: {'crontab @reboot' if entry else 'not installed'}")
+    if LOG_FILE.exists():
+        lines = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-5:]
+        print(f"\nLast lines of {LOG_FILE.name}:")
+        print("\n".join("  " + l for l in lines) or "  (empty)")
+
+
+def read_crontab() -> str:
+    try:
+        res = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+    except FileNotFoundError:
+        return ""
+    return res.stdout if res.returncode == 0 else ""  # non-zero = "no crontab for user"
+
+
+def write_crontab(content: str) -> bool:
+    try:
+        res = subprocess.run(["crontab", "-"], input=content, capture_output=True, text=True)
+    except FileNotFoundError:
+        print("The 'crontab' command was not found. Install cron, or use systemd (see README).")
+        return False
+    if res.returncode != 0:
+        print(f"crontab failed: {res.stderr.strip()}")
+        return False
+    return True
+
+
+def cron_line() -> str:
+    # sleep 30: let the network come up after boot. '%' is special in crontab, so escape it.
+    line = (f'@reboot sleep 30 && cd "{BASE_DIR}" && "{sys.executable}" "{SCRIPT}" '
+            f'>> "{LOG_FILE}" 2>&1 {CRON_TAG}')
+    return line.replace("%", "\\%")
+
+
+def install_cron() -> bool:
+    """Add (or replace) our @reboot line in the current user's crontab."""
+    require_unix("Cron autostart")
+    lines = [l for l in read_crontab().splitlines() if CRON_TAG not in l]
+    lines.append(cron_line())
+    if not write_crontab("\n".join(lines) + "\n"):
+        return False
+    print("Added to crontab — the bot will start automatically after every boot:")
+    print("  " + cron_line())
+    return True
+
+
+def uninstall_cron() -> None:
+    require_unix("Cron autostart")
+    current = read_crontab().splitlines()
+    lines = [l for l in current if CRON_TAG not in l]
+    if len(lines) == len(current):
+        print("No kyiv_air_alert_bot entry in crontab.")
+        return
+    if write_crontab("\n".join(lines) + "\n" if lines else ""):
+        print("Removed from crontab. A bot that is running now keeps running; use --stop.")
+
+
 def main() -> None:
     args = sys.argv[1:]
+
+    # Service commands that do not need configuration
+    if "--stop" in args:
+        return stop_background()
+    if "--status" in args:
+        return show_status()
+    if "--uninstall-cron" in args:
+        return uninstall_cron()
 
     if "--regions" in args:
         i = args.index("--regions")
@@ -561,12 +738,37 @@ def main() -> None:
             sys.exit(1)
         run_setup(read_env_file())
         cfg = Config()
-        if "--setup" in args and not ask_yes_no("Start monitoring now?", True):
-            return
+        if fcntl is not None and "--install-cron" not in args and "--background" not in args:
+            print("How should the bot run?")
+            print("  1) Autostart on boot (crontab @reboot) and start in background now")
+            print("  2) Start in background now, no autostart")
+            print("  3) Run here in this terminal (Ctrl+C to stop)")
+            print("  4) Don't start now")
+            choice = input("Choose [1]: ").strip() or "1"
+            if choice == "1":
+                if install_cron():
+                    start_background()
+                return
+            if choice == "2":
+                start_background()
+                return
+            if choice == "4":
+                return
 
     if "--test" in args:
         sys.exit(0 if send_telegram(cfg, "✅ Тестове повідомлення від kyiv_air_alert_bot") else 1)
 
+    if "--install-cron" in args:
+        if install_cron():
+            start_background()
+        return
+    if "--background" in args:
+        start_background()
+        return
+
+    if not acquire_lock():
+        log.info("Another copy is already running (pid %s) — exiting.", running_pid())
+        return
     monitor(cfg)
 
 
